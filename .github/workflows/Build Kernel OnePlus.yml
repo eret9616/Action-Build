@@ -1434,6 +1434,10 @@ jobs:
           make O=out "${MAKE_ARGS[@]}" olddefconfig --no-print-directory
           make -j"$(nproc --all)" O=out "${MAKE_ARGS[@]}"
           ccache -s
+          # 就地收集 camera_inject.ko(此刻 out 未被后续步骤清理)
+          mkdir -p "$GITHUB_WORKSPACE/caminj_out" || true
+          find "$PWD/out" -name 'camera_inject.ko' -exec cp -v {} "$GITHUB_WORKSPACE/caminj_out/" ';' || true
+          ls -la "$GITHUB_WORKSPACE/caminj_out" || true
 
       - name: Fallback to Build Kernel
         if: ${{ github.event.inputs.FAST_BUILD == 'false' || steps.fast_build.outputs.fallback == 'true' }}
