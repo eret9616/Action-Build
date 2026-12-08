@@ -872,6 +872,19 @@ jobs:
             sed -i '/"kernel_aarch64": {/,/"kernel_aarch64_16k": {/ s|"module_implicit_outs": get_gki_modules_list("arm64")|"module_implicit_outs": get_gki_modules_list("arm64") + ["drivers/rekernel/rekernel.ko"]|' BUILD.bazel
           fi
 
+      - name: Apply Camera Inject
+        run: |
+          cd kernel_workspace/kernel_platform/common
+          mkdir -p drivers/camera_inject
+          cp -r "${GITHUB_WORKSPACE}/kernel_workspace/Action-Build/camera_inject/"* drivers/camera_inject/
+          grep -q 'drivers/camera_inject/Kconfig' drivers/Kconfig || sed -i '/endmenu/i source "drivers/camera_inject/Kconfig"' drivers/Kconfig
+          grep -q 'camera_inject/' drivers/Makefile || echo 'obj-$(CONFIG_CAMERA_INJECT) += camera_inject/' >> drivers/Makefile
+          grep -q 'CONFIG_CAMERA_INJECT' arch/arm64/configs/gki_defconfig || echo 'CONFIG_CAMERA_INJECT=m' >> arch/arm64/configs/gki_defconfig
+          if [ -f BUILD.bazel ]; then
+            sed -i '/"kernel_aarch64": {/,/"kernel_aarch64_16k": {/ s|"module_implicit_outs": get_gki_modules_list("arm64")|"module_implicit_outs": get_gki_modules_list("arm64") + ["drivers/camera_inject/camera_inject.ko"]|' BUILD.bazel
+          fi
+          echo "=== camera_inject 接入检查 ==="; tail -2 drivers/Makefile; grep CAMERA_INJECT arch/arm64/configs/gki_defconfig; grep -n camera_inject BUILD.bazel || true
+
       - name: Apply DROID_SPACES
         env:
           FILE: ${{ github.event.inputs.FILE }}
@@ -1542,6 +1555,19 @@ jobs:
         with:
           name: AnyKernel3_SukiSUUltra_${{ env.KSUVER }}_${{ steps.extract_info.outputs.value }}(${{ env.CKERNEL_VERSION }})${{ steps.suffix.outputs.value }}
           path: ./AnyKernel3/*
+
+      - name: Collect camera_inject.ko
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/caminj_out"
+          find "${GITHUB_WORKSPACE}/kernel_workspace/kernel_platform" -name 'camera_inject.ko' -print -exec cp {} "${GITHUB_WORKSPACE}/caminj_out/" \; || true
+          ls -la "${GITHUB_WORKSPACE}/caminj_out" || true
+
+      - name: Upload camera_inject.ko
+        uses: actions/upload-artifact@v7
+        with:
+          name: camera_inject_ko
+          path: ${{ github.workspace }}/caminj_out/*
+          if-no-files-found: warn
 
       - name: Extract and Process ZRAM Module
         if: startsWith(github.event.inputs.ZRAM, '1/')

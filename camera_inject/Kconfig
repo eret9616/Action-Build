@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0
+config CAMERA_INJECT
+	tristate "Camera frame inject via kprobe (debug)"
+	default m
+	depends on KPROBES
+	help
+	  Probe (and later inject) camera frames by kprobe-ing vb2_buffer_done.
+	  Built as a loadable module (.ko); insmod to enable, rmmod to revert.
