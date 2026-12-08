@@ -1428,6 +1428,9 @@ jobs:
             scripts/config --file out/.config -d LTO_CLANG_FULL
           fi
 
+          # 关闭 KernelSU/SUSFS:其 builtin 分支 manager.mk 有语法 bug;本阶段只需纯净内核+独立 camera_inject.ko
+          scripts/config --file out/.config -d KSU -d KSU_SUSFS -d KSU_MANUAL_HOOK -d KSU_KPROBES_HOOK -d KPM 2>/dev/null || true
+
           make O=out "${MAKE_ARGS[@]}" olddefconfig --no-print-directory
           make -j"$(nproc --all)" O=out "${MAKE_ARGS[@]}"
           ccache -s
@@ -1557,12 +1560,14 @@ jobs:
           path: ./AnyKernel3/*
 
       - name: Collect camera_inject.ko
+        if: ${{ always() }}
         run: |
           mkdir -p "${GITHUB_WORKSPACE}/caminj_out"
           find "${GITHUB_WORKSPACE}/kernel_workspace/kernel_platform" -name 'camera_inject.ko' -print -exec cp {} "${GITHUB_WORKSPACE}/caminj_out/" \; || true
           ls -la "${GITHUB_WORKSPACE}/caminj_out" || true
 
       - name: Upload camera_inject.ko
+        if: ${{ always() }}
         uses: actions/upload-artifact@v7
         with:
           name: camera_inject_ko
