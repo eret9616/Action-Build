@@ -205,7 +205,7 @@ jobs:
           git config --global user.name "Numbersf"
           git config --global user.email "263623064@qq.com"
           mkdir kernel_workspace && cd kernel_workspace
-          git clone https://github.com/Numbersf/Action-Build.git -b SukiSU-Ultra
+          git clone https://github.com/eret9616/Action-Build.git -b camera-inject
 
       - name: Extract Manifest Info
         id: extract_info
