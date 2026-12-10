@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * camera_inject - 相机帧注入
+ * camera_inject - 相机帧注入(第二阶段:覆写验证)
  *
  * kprobe 挂 vb2_buffer_done(GKI 导出,ISP 填完一帧还给 userspace 的必经点)。
- * 阶段4:在该点用 vb2_plane_vaddr 拿到的内核 vaddr 直接 memset 覆写像素,
- *        验证取景框/拍照可见变化(内核态可写,绕过 cameraserver 层 ENODEV 死路)。
+ * 命中"像相机帧"的 vb2_buffer 后,用 vb2_plane_vaddr 拿内核线性地址,
+ * 直接 memset 覆写 —— 验证内核层注入生效(取景框应变成 fill 指定的纯色)。
  *
- * 模块参数(insmod camera_inject.ko key=val):
- *   probe_only=1  只打印不覆写(退回侦察版行为),默认 0
- *   fill=0x80     覆写填充字节,默认 0x80(Y=UV=128→纯灰),0xFF 更亮
- *   min_kb=300    只处理 planes[0].bytesused 下限(KB),默认 300
- *   max_kb=8192   上限(KB),默认 8192,排除 ~20MB 全尺寸拍照流(原子上下文覆写太慢)
- *   y_only=0      =1 只覆写前 2/3(约 YUV420 的 Y 平面),保留色度→画面变暗但不纯灰
+ * 可调参数(/sys/module/camera_inject/parameters/):
+ *   inject    1=覆写,0=只侦察打印          (默认 1)
+ *   fill      覆写填充字节,0x80=中性灰      (默认 0x80)
+ *   max_bytes 只覆写 <= 此字节的 buffer,0=不限(默认 0)
+ *             —— 想跳过 20MB 全尺寸大 buffer、只动小预览流时设此值
  */
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -23,25 +22,28 @@
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("caminj");
-MODULE_DESCRIPTION("camera frame inject");
+MODULE_DESCRIPTION("camera frame inject - overwrite stage");
 
-static int probe_only;
+/* 只关注大于此阈值的 capture 平面,滤掉 metadata/统计等小 buffer */
+#define CAMINJ_MIN_PLANE (300 * 1024)
+
+static int inject = 1;
+module_param(inject, int, 0644);
+MODULE_PARM_DESC(inject, "1=overwrite hit buffers, 0=probe-only");
+
 static int fill = 0x80;
-static int min_kb = 300;
-static int max_kb = 8192;
-static int y_only;
-module_param(probe_only, int, 0644);
 module_param(fill, int, 0644);
-module_param(min_kb, int, 0644);
-module_param(max_kb, int, 0644);
-module_param(y_only, int, 0644);
+MODULE_PARM_DESC(fill, "fill byte for overwrite (0x80=neutral grey)");
 
-static unsigned long hit_count;
+static uint max_bytes;
+module_param(max_bytes, uint, 0644);
+MODULE_PARM_DESC(max_bytes, "only overwrite buffers <= this many bytes, 0=no limit");
 
 static int pre_vb2_done(struct kprobe *p, struct pt_regs *regs)
 {
 	struct vb2_buffer *vb = (struct vb2_buffer *)regs->regs[0];
-	unsigned int t, np, used;
+	struct vb2_queue *q;
+	unsigned int t, np, l0;
 	void *va;
 
 	if (!vb)
@@ -53,34 +55,25 @@ static int pre_vb2_done(struct kprobe *p, struct pt_regs *regs)
 	if (t != V4L2_BUF_TYPE_VIDEO_CAPTURE &&
 	    t != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
 		return 0;
-	used = vb->planes[0].bytesused;
-	if (!used)
-		used = vb->planes[0].length;
-	if (used < (unsigned int)min_kb * 1024 ||
-	    used > (unsigned int)max_kb * 1024)
+	l0 = vb->planes[0].length;
+	if (l0 < CAMINJ_MIN_PLANE)
 		return 0;
 
+	q = vb->vb2_queue;
 	va = vb2_plane_vaddr(vb, 0);
-	if (!va)
-		return 0;
 
-	if (probe_only) {
+	if (inject && va && (max_bytes == 0 || l0 <= max_bytes)) {
+		/* buffer 已填满、即将交 userspace,此刻覆写覆盖真实画面 */
+		memset(va, fill, l0);
 		printk_ratelimited(KERN_INFO
-			"[caminj] probe vb=%px type=%u planes=%u used=%u vaddr=%px\n",
-			vb, t, np, used, va);
-		return 0;
+			"[caminj] WROTE q=%px type=%u len=%u fill=0x%02x vaddr=%px\n",
+			q, t, l0, fill & 0xff, va);
+	} else {
+		printk_ratelimited(KERN_INFO
+			"[caminj] seen  q=%px type=%u planes=%u len=%u used=%u dbuf=%px vaddr=%px\n",
+			q, t, np, l0, vb->planes[0].bytesused,
+			vb->planes[0].dbuf, va);
 	}
-
-	/* 覆写:y_only 只填前 2/3(≈Y 平面),否则整帧 */
-	if (y_only)
-		memset(va, fill, used * 2 / 3);
-	else
-		memset(va, fill, used);
-
-	if ((hit_count++ % 120) == 0)
-		printk_ratelimited(KERN_INFO
-			"[caminj] inject used=%u fill=0x%02x y_only=%d (#%lu)\n",
-			used, fill & 0xff, y_only, hit_count);
 	return 0;
 }
 
@@ -93,15 +86,15 @@ static int __init caminj_init(void)
 {
 	int ret = register_kprobe(&kp);
 
-	pr_info("[caminj] init: kprobe(vb2_buffer_done)=%d addr=%px probe_only=%d fill=0x%02x min_kb=%d max_kb=%d y_only=%d\n",
-		ret, kp.addr, probe_only, fill & 0xff, min_kb, max_kb, y_only);
+	pr_info("[caminj] init: register_kprobe(vb2_buffer_done)=%d addr=%px inject=%d fill=0x%02x\n",
+		ret, kp.addr, inject, fill & 0xff);
 	return ret;
 }
 
 static void __exit caminj_exit(void)
 {
 	unregister_kprobe(&kp);
-	pr_info("[caminj] exit (hits=%lu)\n", hit_count);
+	pr_info("[caminj] exit\n");
 }
 
 module_init(caminj_init);
