@@ -23,6 +23,7 @@
 #include <linux/vmalloc.h>
 #include <linux/debugfs.h>
 #include <linux/uaccess.h>
+#include <linux/dma-mapping.h>
 #include <linux/videodev2.h>
 #include <media/videobuf2-core.h>
 
@@ -53,6 +54,21 @@ static void *injbuf;                  /* 用户态推来的注入帧 */
 static unsigned int inj_len;
 
 static struct dentry *dbg_dir;
+
+/* 把 CPU memcpy 写进 buffer 的数据刷回内存,供显示端(走 DMA 读内存)看到,
+ * 否则脏缓存行残留会和旧帧混出规律横纹。dma-contig 的 cookie 即 dma 地址。 */
+static void caminj_sync_to_dev(struct vb2_buffer *vb, struct vb2_queue *q,
+			       unsigned int len)
+{
+	void *ck;
+
+	if (!q || !q->dev)
+		return;
+	ck = vb2_plane_cookie(vb, 0);
+	if (!ck)
+		return;
+	dma_sync_single_for_device(q->dev, *(dma_addr_t *)ck, len, DMA_TO_DEVICE);
+}
 
 static int pre_vb2_done(struct kprobe *p, struct pt_regs *regs)
 {
@@ -96,10 +112,12 @@ static int pre_vb2_done(struct kprobe *p, struct pt_regs *regs)
 			/* 贴图:推来的帧按目标 buffer 大小对齐覆写 */
 			n = min(l0, il);
 			memcpy(va, injbuf, n);
+			caminj_sync_to_dev(vb, q, n);
 			printk_ratelimited(KERN_INFO
 				"[caminj] PASTE q=%px len=%u from=%u\n", q, l0, n);
 		} else {
 			memset(va, fill, l0);
+			caminj_sync_to_dev(vb, q, l0);
 			printk_ratelimited(KERN_INFO
 				"[caminj] FILL  q=%px len=%u fill=0x%02x\n",
 				q, l0, fill & 0xff);
