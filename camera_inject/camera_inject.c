@@ -24,6 +24,7 @@
 #include <linux/debugfs.h>
 #include <linux/uaccess.h>
 #include <linux/dma-mapping.h>
+#include <linux/interrupt.h>
 #include <linux/videodev2.h>
 #include <media/videobuf2-core.h>
 
@@ -75,9 +76,15 @@ static int pre_vb2_done(struct kprobe *p, struct pt_regs *regs)
 	struct vb2_buffer *vb = (struct vb2_buffer *)regs->regs[0];
 	struct vb2_queue *q;
 	unsigned int t, np, l0, n;
+	bool do_dump, do_inject;
 	void *va;
 
 	if (!vb)
+		return 0;
+	/* vb2_plane_vaddr 可能触发 dma_buf_vmap→vmalloc(会睡眠)。抓拍完成帧走
+	 * 硬件中断(atomic/IRQ)上下文,此时 vmap 会 BUG→内核 panic 重启。
+	 * 预览帧走可睡眠线程所以正常,一抓拍就崩。中断上下文一律跳过。 */
+	if (in_interrupt())
 		return 0;
 	np = vb->num_planes;
 	if (np == 0 || np > VB2_MAX_PLANES)
@@ -91,12 +98,26 @@ static int pre_vb2_done(struct kprobe *p, struct pt_regs *regs)
 		return 0;
 
 	q = vb->vb2_queue;
+
+	/* 先判定这帧是否要处理。只有目标那一路才 vmap;非目标(如 20MB 抓拍
+	 * buffer)直接返回,不做昂贵且可能触发睡眠的映射。 */
+	do_dump = (dump && !READ_ONCE(dumped) && dumpbuf &&
+		   (target_len == 0 || l0 == target_len));
+	do_inject = (inject && (max_bytes == 0 || l0 <= max_bytes) &&
+		     (target_len == 0 || l0 == target_len));
+	if (!do_dump && !do_inject) {
+		if (!dump)
+			printk_ratelimited(KERN_INFO
+				"[caminj] seen  q=%px type=%u len=%u used=%u\n",
+				q, t, l0, vb->planes[0].bytesused);
+		return 0;
+	}
+
 	va = vb2_plane_vaddr(vb, 0);
 	if (!va)
 		return 0;
 
-	if (dump && !READ_ONCE(dumped) && dumpbuf &&
-	    (target_len == 0 || l0 == target_len)) {
+	if (do_dump) {
 		n = min(l0, CAMINJ_CAP);
 		memcpy(dumpbuf, va, n);
 		dumped_len = n; dumped_buflen = l0; dumped_q = (unsigned long)q;
@@ -104,8 +125,7 @@ static int pre_vb2_done(struct kprobe *p, struct pt_regs *regs)
 		pr_info("[caminj] DUMPED q=%px len=%u cap=%u\n", q, l0, n);
 	}
 
-	if (inject && (max_bytes == 0 || l0 <= max_bytes) &&
-	    (target_len == 0 || l0 == target_len)) {
+	if (do_inject) {
 		unsigned int il = READ_ONCE(inj_len);
 
 		if (il && injbuf) {
@@ -122,13 +142,10 @@ static int pre_vb2_done(struct kprobe *p, struct pt_regs *regs)
 				"[caminj] FILL  q=%px len=%u fill=0x%02x\n",
 				q, l0, fill & 0xff);
 		}
-	} else if (!dump) {
-		printk_ratelimited(KERN_INFO
-			"[caminj] seen  q=%px type=%u len=%u used=%u\n",
-			q, t, l0, vb->planes[0].bytesused);
 	}
 	return 0;
 }
+
 
 static ssize_t frame_read(struct file *f, char __user *u, size_t c, loff_t *p)
 {
