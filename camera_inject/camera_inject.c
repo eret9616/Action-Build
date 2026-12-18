@@ -81,12 +81,18 @@ static int pre_vb2_done(struct kprobe *p, struct pt_regs *regs)
 
 	if (!vb)
 		return 0;
+	np = vb->num_planes;
+	/* 诊断:打印每个经过的 buffer 的类型/平面数/首平面长度/是否中断上下文,
+	 * 用来找实时预览里是否存在可注入的 raw 输入(OUTPUT 类型)缓冲。 */
+	printk_ratelimited(KERN_INFO "[caminj] bd t=%u np=%u l0=%u irq=%d\n",
+		vb->type, np,
+		(np && np <= VB2_MAX_PLANES) ? vb->planes[0].length : 0u,
+		(int)!!in_interrupt());
 	/* vb2_plane_vaddr 可能触发 dma_buf_vmap→vmalloc(会睡眠)。抓拍完成帧走
 	 * 硬件中断(atomic/IRQ)上下文,此时 vmap 会 BUG→内核 panic 重启。
 	 * 预览帧走可睡眠线程所以正常,一抓拍就崩。中断上下文一律跳过。 */
 	if (in_interrupt())
 		return 0;
-	np = vb->num_planes;
 	if (np == 0 || np > VB2_MAX_PLANES)
 		return 0;
 	t = vb->type;
